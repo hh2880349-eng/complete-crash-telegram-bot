@@ -1,296 +1,210 @@
 import os
 import sqlite3
-from datetime import datetime, date
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
+from datetime import datetime, timezone
+from telegram import Update
+from telegram.ext import Application, CommandHandler, ContextTypes
 
-TOKEN = os.getenv("BOT_TOKEN")
-DB_PATH = os.getenv("DB_PATH", "crash_bot.db")
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+PORT = int(os.getenv("PORT", "10000"))
+PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "change-this-secret-123456789")
+DB_PATH = os.getenv("DB_PATH", "crashbot.db")
+
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN environment variable is missing.")
+if not PUBLIC_URL:
+    raise RuntimeError("RENDER_EXTERNAL_URL is missing. Deploy this app as a Render Web Service.")
 
 def db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
-    conn.execute("""CREATE TABLE IF NOT EXISTS users (
-        user_id INTEGER PRIMARY KEY, balance REAL NOT NULL DEFAULT 100.0,
-        stop_loss REAL NOT NULL DEFAULT 20.0, take_profit REAL NOT NULL DEFAULT 20.0,
-        compound_pct REAL NOT NULL DEFAULT 5.0
-    )""")
-    conn.execute("""CREATE TABLE IF NOT EXISTS rounds (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
-        created_at TEXT NOT NULL, stake REAL NOT NULL, target REAL NOT NULL,
-        crash REAL NOT NULL, pnl REAL NOT NULL
-    )""")
-    conn.commit()
     return conn
 
+def init_db():
+    with db() as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            balance REAL NOT NULL DEFAULT 1000,
+            stop_loss REAL NOT NULL DEFAULT 100,
+            take_profit REAL NOT NULL DEFAULT 100
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS rounds (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            stake REAL NOT NULL,
+            target REAL NOT NULL,
+            crash REAL NOT NULL,
+            result TEXT NOT NULL,
+            pnl REAL NOT NULL,
+            created_at TEXT NOT NULL
+        )""")
+
 def ensure_user(user_id):
-    conn = db()
-    conn.execute("INSERT OR IGNORE INTO users(user_id) VALUES (?)", (user_id,))
-    conn.commit()
-    row = conn.execute("SELECT * FROM users WHERE user_id=?", (user_id,)).fetchone()
-    conn.close()
-    return row
+    with db() as conn:
+        conn.execute("INSERT OR IGNORE INTO users(user_id) VALUES (?)", (user_id,))
 
-def money(x):
-    return f"{x:.2f}"
-
-def daily_totals(user_id):
-    conn = db()
-    row = conn.execute(
-        "SELECT COALESCE(SUM(pnl),0) AS pnl, COUNT(*) AS n FROM rounds "
-        "WHERE user_id=? AND date(created_at)=date('now','localtime')",
-        (user_id,)
-    ).fetchone()
-    conn.close()
-    return float(row["pnl"]), int(row["n"])
-
-def limit_status(user_id):
-    u = ensure_user(user_id)
-    pnl, _ = daily_totals(user_id)
-    if pnl <= -abs(u["stop_loss"]):
-        return "STOP LOSS reached"
-    if pnl >= abs(u["take_profit"]):
-        return "TAKE PROFIT reached"
-    return "Within configured daily limits"
+def get_user(user_id):
+    ensure_user(user_id)
+    with db() as conn:
+        return conn.execute("SELECT * FROM users WHERE user_id=?", (user_id,)).fetchone()
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ensure_user(update.effective_user.id)
-    keyboard = [
-        [InlineKeyboardButton("💰 Balance", callback_data="balance"),
-         InlineKeyboardButton("📊 Stats", callback_data="stats")],
-        [InlineKeyboardButton("🧮 Plan a round", callback_data="plan"),
-         InlineKeyboardButton("⚙️ Risk settings", callback_data="risk")]
-    ]
     await update.message.reply_text(
-        "🎮 COMPLETE CRASH BOT\\n\\n"
-        "Demo tracker ও calculator প্রস্তুত। এটি Crash ফলাফল predict করে না "
-        "এবং কোনো real-money bet place করে না।\\n\\n"
-        "কমান্ড দেখতে /help লিখুন।",
-        reply_markup=InlineKeyboardMarkup(keyboard)
+        "🎮 স্বাগতম Complete Crash Demo Bot-এ!\n\n"
+        "এটি শুধু ডেমো হিসাব, রেকর্ড ও ক্যালকুলেটর—Crash ফলাফল পূর্বাভাস দেয় না, "
+        "কোনো betting account-এ যুক্ত হয় না এবং স্বয়ংক্রিয় বাজি ধরে না।\n\n"
+        "কমান্ড দেখতে /help লিখুন।"
     )
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = (
-        "📚 COMMANDS\\n"
-        "/balance — বর্তমান demo balance\\n"
-        "/plan STAKE TARGET — stake/cashout হিসাব\\n"
-        "/record STAKE TARGET CRASH — একটি round record\\n"
-        "/history — শেষ 10টি round\\n"
-        "/stats — win/loss ও P/L summary\\n"
-        "/compound PERCENT — compounding rate সেট\\n"
-        "/nextstake — balance অনুযায়ী stake estimate\\n"
-        "/limits STOPLOSS TAKEPROFIT — দৈনিক সীমা সেট\\n"
-        "/risk — risk settings ও daily status\\n"
-        "/help — এই তালিকা\\n\\n"
-        "উদাহরণ: /record 2 2 2.5\\n"
-        "অর্থ: stake 2, target 2x, crash result 2.5x।"
-    )
-    await update.message.reply_text(msg)
-
-async def balance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    u = ensure_user(update.effective_user.id)
-    pnl, n = daily_totals(update.effective_user.id)
     await update.message.reply_text(
-        f"💰 Demo balance: ${money(u['balance'])}\\n"
-        f"আজকের round: {n}\\nআজকের P/L: ${money(pnl)}"
+        "📘 কমান্ড তালিকা\n"
+        "/balance — ডেমো ব্যালেন্স\n"
+        "/plan STAKE TARGET — সম্ভাব্য ডেমো লাভ/ক্ষতি হিসাব\n"
+        "/record STAKE TARGET CRASH — রাউন্ডের ফল রেকর্ড\n"
+        "/history — শেষ ১০টি রাউন্ড\n"
+        "/stats — মোট পরিসংখ্যান\n"
+        "/compound PERCENT — ব্যালেন্সের শতাংশ হিসাব\n"
+        "/nextstake — আগের রেকর্ড অনুযায়ী ডেমো পরামর্শ\n"
+        "/limits STOPLOSS TAKEPROFIT — সীমা সেট\n"
+        "/risk — ঝুঁকি সংক্রান্ত তথ্য\n\n"
+        "উদাহরণ: /plan 10 2\nউদাহরণ: /record 10 2 2.4"
     )
 
-async def plan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    ensure_user(update.effective_user.id)
-    if len(context.args) != 2:
-        await update.message.reply_text("ব্যবহার: /plan STAKE TARGET\\nউদাহরণ: /plan 2 1.8")
-        return
+async def balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    u = get_user(update.effective_user.id)
+    await update.message.reply_text(f"💰 ডেমো ব্যালেন্স: {u['balance']:.2f}")
+
+async def plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         stake, target = map(float, context.args)
         if stake <= 0 or target <= 1:
             raise ValueError()
-    except ValueError:
-        await update.message.reply_text("Stake অবশ্যই 0-এর বেশি এবং target 1x-এর বেশি হতে হবে।")
-        return
-    profit = stake * (target - 1)
-    await update.message.reply_text(
-        f"🧮 ROUND PLAN (demo)\\nStake: ${money(stake)}\\n"
-        f"Target cashout: {target:.2f}x\\n"
-        f"সম্ভাব্য gross profit: ${money(profit)}\\n"
-        f"Target-এর আগে crash হলে সম্ভাব্য loss: ${money(stake)}\\n"
-        "এটি কেবল হিসাব; জয়ের সম্ভাবনা বা ফলাফলের পূর্বাভাস নয়।"
-    )
+        await update.message.reply_text(
+            f"🧮 ডেমো হিসাব\nস্টেক: {stake:.2f}\nটার্গেট: {target:.2f}x\n"
+            f"টার্গেটে পৌঁছালে লাভ: {stake*(target-1):.2f}\n"
+            f"টার্গেটের আগে ক্র্যাশ হলে ক্ষতি: {stake:.2f}\n"
+            "এটি কেবল গাণিতিক হিসাব; ফলাফল অনুমান করে না।"
+        )
+    except Exception:
+        await update.message.reply_text("ব্যবহার: /plan STAKE TARGET\nউদাহরণ: /plan 10 2")
 
-async def record_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    u = ensure_user(uid)
-    if len(context.args) != 3:
-        await update.message.reply_text("ব্যবহার: /record STAKE TARGET CRASH\\nউদাহরণ: /record 2 1.8 2.4")
-        return
+async def record(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         stake, target, crash = map(float, context.args)
-        if stake <= 0 or target <= 1 or crash <= 0 or stake > u["balance"]:
+        if stake <= 0 or target <= 1 or crash < 1:
             raise ValueError()
-    except ValueError:
-        await update.message.reply_text("ইনপুট ভুল। Stake balance-এর বেশি হতে পারবে না; সব সংখ্যা সঠিক দিন।")
-        return
-
-    # Simplified crash-game accounting: target reached if crash >= target.
-    pnl = stake * (target - 1) if crash >= target else -stake
-    new_balance = max(0.0, float(u["balance"]) + pnl)
-    conn = db()
-    conn.execute("UPDATE users SET balance=? WHERE user_id=?", (new_balance, uid))
-    conn.execute(
-        "INSERT INTO rounds(user_id,created_at,stake,target,crash,pnl) VALUES (?,?,?,?,?,?)",
-        (uid, datetime.now().isoformat(timespec="seconds"), stake, target, crash, pnl)
-    )
-    conn.commit()
-    conn.close()
-    daily_pnl, _ = daily_totals(uid)
-    result = "WIN (demo)" if pnl > 0 else "LOSS (demo)" if pnl < 0 else "BREAK EVEN"
-    await update.message.reply_text(
-        f"🧾 ROUND RECORDED — {result}\\n"
-        f"Crash: {crash:.2f}x | Target: {target:.2f}x\\n"
-        f"Round P/L: ${money(pnl)}\\n"
-        f"New demo balance: ${money(new_balance)}\\n"
-        f"Today's P/L: ${money(daily_pnl)}\\n"
-        f"Risk status: {limit_status(uid)}"
-    )
-
-async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    ensure_user(uid)
-    conn = db()
-    rows = conn.execute(
-        "SELECT * FROM rounds WHERE user_id=? ORDER BY id DESC LIMIT 10", (uid,)
-    ).fetchall()
-    conn.close()
-    if not rows:
-        await update.message.reply_text("এখনো কোনো round record করা হয়নি।")
-        return
-    lines = ["📜 LAST 10 ROUNDS"]
-    for r in rows:
-        lines.append(
-            f"#{r['id']} | stake ${money(r['stake'])} | target {r['target']:.2f}x "
-            f"| crash {r['crash']:.2f}x | P/L ${money(r['pnl'])}"
+        uid = update.effective_user.id
+        u = get_user(uid)
+        won = crash >= target
+        pnl = stake * (target - 1) if won else -stake
+        new_balance = u["balance"] + pnl
+        result = "WIN" if won else "LOSS"
+        with db() as conn:
+            conn.execute("UPDATE users SET balance=? WHERE user_id=?", (new_balance, uid))
+            conn.execute(
+                "INSERT INTO rounds(user_id,stake,target,crash,result,pnl,created_at) VALUES(?,?,?,?,?,?,?)",
+                (uid, stake, target, crash, result, pnl, datetime.now(timezone.utc).isoformat())
+            )
+        await update.message.reply_text(
+            f"{'🟢 জয়' if won else '🔴 ক্ষতি'} — ডেমো রেকর্ড\n"
+            f"Crash: {crash:.2f}x | Target: {target:.2f}x\n"
+            f"পরিবর্তন: {pnl:+.2f}\nনতুন ডেমো ব্যালেন্স: {new_balance:.2f}"
         )
-    await update.message.reply_text("\\n".join(lines))
+    except Exception:
+        await update.message.reply_text("ব্যবহার: /record STAKE TARGET CRASH\nউদাহরণ: /record 10 2 2.4")
 
-async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    u = ensure_user(uid)
-    conn = db()
-    r = conn.execute(
-        "SELECT COUNT(*) n, SUM(CASE WHEN pnl>0 THEN 1 ELSE 0 END) wins, "
-        "SUM(CASE WHEN pnl<0 THEN 1 ELSE 0 END) losses, COALESCE(SUM(pnl),0) pnl "
-        "FROM rounds WHERE user_id=?", (uid,)
-    ).fetchone()
-    conn.close()
-    wins, losses = int(r["wins"] or 0), int(r["losses"] or 0)
-    total = int(r["n"] or 0)
-    rate = (wins / total * 100) if total else 0
+async def history(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM rounds WHERE user_id=? ORDER BY id DESC LIMIT 10",
+            (update.effective_user.id,)
+        ).fetchall()
+    if not rows:
+        await update.message.reply_text("এখনো কোনো রাউন্ড রেকর্ড করা হয়নি।")
+        return
+    lines = ["🧾 শেষ ১০টি ডেমো রেকর্ড:"]
+    for r in rows:
+        lines.append(f"#{r['id']} {r['result']} | stake {r['stake']:.2f} | target {r['target']:.2f}x | crash {r['crash']:.2f}x | {r['pnl']:+.2f}")
+    await update.message.reply_text("\n".join(lines))
+
+async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    with db() as conn:
+        r = conn.execute(
+            "SELECT COUNT(*) n, SUM(CASE WHEN result='WIN' THEN 1 ELSE 0 END) w, "
+            "SUM(CASE WHEN result='LOSS' THEN 1 ELSE 0 END) l, COALESCE(SUM(pnl),0) pnl "
+            "FROM rounds WHERE user_id=?", (update.effective_user.id,)
+        ).fetchone()
     await update.message.reply_text(
-        f"📊 ALL-TIME STATS\\nRounds: {total}\\nWins: {wins}\\nLosses: {losses}\\n"
-        f"Win rate: {rate:.1f}%\\nNet P/L: ${money(float(r['pnl']))}\\n"
-        f"Demo balance: ${money(u['balance'])}"
+        f"📊 ডেমো পরিসংখ্যান\nমোট রাউন্ড: {r['n']}\nজয়: {r['w'] or 0}\n"
+        f"ক্ষতি: {r['l'] or 0}\nনিট পরিবর্তন: {r['pnl']:+.2f}"
     )
 
-async def compound_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    u = ensure_user(uid)
-    if len(context.args) != 1:
-        await update.message.reply_text("ব্যবহার: /compound PERCENT\\nউদাহরণ: /compound 3")
-        return
+async def compound(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         pct = float(context.args[0])
-        if pct < 0 or pct > 20:
+        if not 0 < pct <= 100:
             raise ValueError()
-    except ValueError:
-        await update.message.reply_text("0 থেকে 20-এর মধ্যে percentage দিন।")
-        return
-    conn = db()
-    conn.execute("UPDATE users SET compound_pct=? WHERE user_id=?", (pct, uid))
-    conn.commit()
-    conn.close()
-    await update.message.reply_text(f"Compounding rate সেট হয়েছে: {pct:.2f}%")
+        u = get_user(update.effective_user.id)
+        amount = u["balance"] * pct / 100
+        await update.message.reply_text(f"🧮 ব্যালেন্সের {pct:g}% = {amount:.2f} (শুধু ডেমো হিসাব)")
+    except Exception:
+        await update.message.reply_text("ব্যবহার: /compound PERCENT\nউদাহরণ: /compound 3")
 
-async def nextstake_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    u = ensure_user(update.effective_user.id)
-    stake = float(u["balance"]) * float(u["compound_pct"]) / 100
-    await update.message.reply_text(
-        f"🧮 Suggested demo stake: ${money(stake)} "
-        f"({u['compound_pct']:.2f}% of demo balance)\\n"
-        "এটি কোনো betting recommendation নয়। হারানোর সামর্থ্যের বাইরে ঝুঁকি নেবেন না।"
-    )
-
-async def limits_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def nextstake(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
-    ensure_user(uid)
-    if len(context.args) != 2:
-        await update.message.reply_text("ব্যবহার: /limits STOPLOSS TAKEPROFIT\\nউদাহরণ: /limits 10 15")
-        return
+    u = get_user(uid)
+    with db() as conn:
+        last = conn.execute("SELECT result, stake FROM rounds WHERE user_id=? ORDER BY id DESC LIMIT 1", (uid,)).fetchone()
+    suggestion = min(1.0, max(0.0, u["balance"] * 0.01))
+    note = "আগের ফলের ওপর ভিত্তি করে পরের ফল অনুমান করা যায় না।"
+    if last:
+        note += f"\nসর্বশেষ রেকর্ড: {last['result']} (স্টেক {last['stake']:.2f})।"
+    await update.message.reply_text(f"ℹ️ নিরাপদ ডেমো নোট\n১% ব্যালেন্সের উদাহরণ: {suggestion:.2f}\n{note}\nএটি বাজির সুপারিশ নয়।")
+
+async def limits(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         sl, tp = map(float, context.args)
         if sl <= 0 or tp <= 0:
             raise ValueError()
-    except ValueError:
-        await update.message.reply_text("দুটি সীমাই 0-এর বেশি হতে হবে।")
-        return
-    conn = db()
-    conn.execute("UPDATE users SET stop_loss=?, take_profit=? WHERE user_id=?", (sl, tp, uid))
-    conn.commit()
-    conn.close()
-    await update.message.reply_text(f"Daily stop loss: ${money(sl)}\\nDaily take profit: ${money(tp)}")
+        with db() as conn:
+            conn.execute("UPDATE users SET stop_loss=?, take_profit=? WHERE user_id=?",
+                         (sl, tp, update.effective_user.id))
+        await update.message.reply_text(f"সীমা সংরক্ষিত: Stop-loss {sl:.2f}, Take-profit {tp:.2f} (শুধু ডেমো ট্র্যাকিং)")
+    except Exception:
+        await update.message.reply_text("ব্যবহার: /limits STOPLOSS TAKEPROFIT\nউদাহরণ: /limits 10 15")
 
-async def risk_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    u = ensure_user(update.effective_user.id)
-    pnl, n = daily_totals(update.effective_user.id)
+async def risk(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        f"🛡️ RISK SETTINGS\\nDaily stop loss: ${money(u['stop_loss'])}\\n"
-        f"Daily take profit: ${money(u['take_profit'])}\\n"
-        f"Compounding rate: {u['compound_pct']:.2f}%\\n"
-        f"Today's rounds: {n}\\nToday's P/L: ${money(pnl)}\\n"
-        f"Status: {limit_status(update.effective_user.id)}\\n\\n"
-        "এই সীমাগুলো সতর্কবার্তা/ট্র্যাকিংয়ের জন্য; এগুলো কোনো গেম বা বাজি স্বয়ংক্রিয়ভাবে বন্ধ করে না।"
+        "⚠️ ঝুঁকি তথ্য\nCrash গেমের ফল অনিশ্চিত। আগের ফল পরের ফল নিশ্চিত করে না।\n"
+        "এই বট কোনো signal/prediction দেয় না, স্বয়ংক্রিয় betting করে না এবং লাভের নিশ্চয়তা দেয় না। "
+        "শুধু ডেমো হিসাব ও হাতে দেওয়া ফল সংরক্ষণ করে।"
     )
 
-async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    if q.data == "balance":
-        u = ensure_user(q.from_user.id)
-        await q.message.reply_text(f"Demo balance: ${money(u['balance'])}")
-    elif q.data == "stats":
-        fake_update = update
-        uid = q.from_user.id
-        conn = db()
-        r = conn.execute(
-            "SELECT COUNT(*) n, COALESCE(SUM(pnl),0) pnl FROM rounds WHERE user_id=?", (uid,)
-        ).fetchone()
-        conn.close()
-        await q.message.reply_text(f"Rounds: {r['n']} | Net P/L: ${money(float(r['pnl']))}")
-    elif q.data == "plan":
-        await q.message.reply_text("হিসাব: /plan STAKE TARGET\nউদাহরণ: /plan 2 1.8")
-    elif q.data == "risk":
-        u = ensure_user(q.from_user.id)
-        await q.message.reply_text(
-            f"Stop loss ${money(u['stop_loss'])} | Take profit ${money(u['take_profit'])}\\n"
-            f"Compounding {u['compound_pct']:.2f}%"
-        )
-
 def main():
-    if not TOKEN:
-        raise RuntimeError("BOT_TOKEN environment variable is missing. Add your Telegram bot token securely.")
-    app = Application.builder().token(TOKEN).build()
+    init_db()
+    app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
-    app.add_handler(CommandHandler("balance", balance_cmd))
-    app.add_handler(CommandHandler("plan", plan_cmd))
-    app.add_handler(CommandHandler("record", record_cmd))
-    app.add_handler(CommandHandler("history", history_cmd))
-    app.add_handler(CommandHandler("stats", stats_cmd))
-    app.add_handler(CommandHandler("compound", compound_cmd))
-    app.add_handler(CommandHandler("nextstake", nextstake_cmd))
-    app.add_handler(CommandHandler("limits", limits_cmd))
-    app.add_handler(CommandHandler("risk", risk_cmd))
-    app.add_handler(CallbackQueryHandler(buttons))
-    print("Crash assistant bot is running (demo tracker only).")
-    app.run_polling()
+    app.add_handler(CommandHandler("balance", balance))
+    app.add_handler(CommandHandler("plan", plan))
+    app.add_handler(CommandHandler("record", record))
+    app.add_handler(CommandHandler("history", history))
+    app.add_handler(CommandHandler("stats", stats))
+    app.add_handler(CommandHandler("compound", compound))
+    app.add_handler(CommandHandler("nextstake", nextstake))
+    app.add_handler(CommandHandler("limits", limits))
+    app.add_handler(CommandHandler("risk", risk))
+
+    app.run_webhook(
+        listen="0.0.0.0",
+        port=PORT,
+        url_path="telegram",
+        webhook_url=f"{PUBLIC_URL}/telegram",
+        secret_token=WEBHOOK_SECRET,
+        drop_pending_updates=True,
+    )
 
 if __name__ == "__main__":
     main()
